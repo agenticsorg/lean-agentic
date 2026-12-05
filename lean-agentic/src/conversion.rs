@@ -134,6 +134,9 @@ impl Converter {
             // Variables: look up in context for let-bound values
             TermKind::Var(idx) => {
                 if let Some(value) = ctx.value_of(idx) {
+                    // The value was stored relative to the context at its
+                    // binding site; lift it past the idx+1 binders since.
+                    let value = self.lift(arena, value, 0, idx + 1)?;
                     self.whnf(arena, env, ctx, value)?
                 } else {
                     term
@@ -291,9 +294,14 @@ impl Converter {
         })?.clone();
 
         let result = match kind {
+            // The binder being eliminated disappears, so free variables
+            // above it move down by one, and the replacement (which lives
+            // outside the `idx` binders crossed so far) is lifted by `idx`.
             TermKind::Var(i) => {
                 if i == idx {
-                    replacement
+                    self.lift(arena, replacement, 0, idx)?
+                } else if i > idx {
+                    arena.mk_var(i - 1)
                 } else {
                     term
                 }
@@ -347,6 +355,59 @@ impl Converter {
             }
 
             // No free variables in these
+            TermKind::Sort(_) | TermKind::Const(_, _) | TermKind::Lit(_) | TermKind::MVar(_) => term,
+        };
+
+        Ok(result)
+    }
+
+    /// Lift (shift) the free variables of `term` that are at or above
+    /// `cutoff` by `amount`. Needed whenever a term is moved under
+    /// `amount` additional binders, e.g. when a type stored in the context
+    /// is used deeper in the term, or when substituting under a binder.
+    pub fn lift(
+        &mut self,
+        arena: &mut Arena,
+        term: TermId,
+        cutoff: u32,
+        amount: u32,
+    ) -> crate::Result<TermId> {
+        if amount == 0 {
+            return Ok(term);
+        }
+        let kind = arena.kind(term).ok_or_else(|| {
+            crate::Error::Internal(format!("Invalid term ID: {:?}", term))
+        })?.clone();
+
+        let result = match kind {
+            TermKind::Var(i) => {
+                if i >= cutoff {
+                    arena.mk_var(i + amount)
+                } else {
+                    term
+                }
+            }
+            TermKind::App(func, arg) => {
+                let new_func = self.lift(arena, func, cutoff, amount)?;
+                let new_arg = self.lift(arena, arg, cutoff, amount)?;
+                arena.mk_app(new_func, new_arg)
+            }
+            TermKind::Lam(binder, body) => {
+                let new_ty = self.lift(arena, binder.ty, cutoff, amount)?;
+                let new_body = self.lift(arena, body, cutoff + 1, amount)?;
+                arena.mk_lam(crate::term::Binder { ty: new_ty, ..binder }, new_body)
+            }
+            TermKind::Pi(binder, body) => {
+                let new_ty = self.lift(arena, binder.ty, cutoff, amount)?;
+                let new_body = self.lift(arena, body, cutoff + 1, amount)?;
+                arena.mk_pi(crate::term::Binder { ty: new_ty, ..binder }, new_body)
+            }
+            TermKind::Let(binder, value, body) => {
+                let new_ty = self.lift(arena, binder.ty, cutoff, amount)?;
+                let new_val = self.lift(arena, value, cutoff, amount)?;
+                let new_body = self.lift(arena, body, cutoff + 1, amount)?;
+                arena.mk_let(crate::term::Binder { ty: new_ty, ..binder }, new_val, new_body)
+            }
             TermKind::Sort(_) | TermKind::Const(_, _) | TermKind::Lit(_) | TermKind::MVar(_) => term,
         };
 
