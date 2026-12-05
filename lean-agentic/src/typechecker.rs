@@ -63,10 +63,13 @@ impl TypeChecker {
             }
 
             // Γ ⊢ #i : Γ(i)
+            // The stored type is relative to the context at the binding
+            // site, so lift it past the idx+1 binders added since then.
             TermKind::Var(idx) => {
-                ctx.type_of(idx).ok_or_else(|| {
+                let ty = ctx.type_of(idx).ok_or_else(|| {
                     crate::Error::TypeError(format!("Variable #{} not in context", idx))
-                })
+                })?;
+                self.converter.lift(arena, ty, 0, idx + 1)
             }
 
             // Γ ⊢ f a : B[x := a] if Γ ⊢ f : Πx:A.B and Γ ⊢ a : A
@@ -335,5 +338,102 @@ mod tests {
         } else {
             panic!("Expected Pi type");
         }
+    }
+
+    // Regression tests for de Bruijn handling. Before `lift` was applied to
+    // variable types and in substitution, the kernel accepted a closed
+    // proof of False: (λ(A:Sort1). λ(x:A). x) Sort0 : Π(A:Sort0). A.
+
+    fn sort(arena: &mut Arena, levels: &mut LevelArena, n: u32) -> TermId {
+        let mut l = levels.zero();
+        for _ in 0..n {
+            l = levels.succ(l);
+        }
+        arena.mk_sort(l)
+    }
+
+    #[test]
+    fn test_rejects_proof_of_false() {
+        let mut arena = Arena::new();
+        let mut levels = LevelArena::new();
+        let env = Environment::new();
+        let ctx = Context::new();
+        let mut tc = TypeChecker::new();
+        let x = SymbolId::new(0);
+
+        let s0 = sort(&mut arena, &mut levels, 0);
+        let s1 = sort(&mut arena, &mut levels, 1);
+        let v0 = arena.mk_var(0);
+
+        // False := Π(A:Sort0). A
+        let falsity = arena.mk_pi(Binder::new(x, s0), v0);
+
+        // (λ(A:Sort1). λ(x:A). x) Sort0
+        let inner = arena.mk_lam(Binder::new(x, v0), v0);
+        let id = arena.mk_lam(Binder::new(x, s1), inner);
+        let bogus = arena.mk_app(id, s0);
+
+        assert!(tc.check(&mut arena, &mut levels, &env, &ctx, bogus, falsity).is_err());
+
+        // Its correct type is Π(x:Sort0). Sort0
+        let expected = arena.mk_pi(Binder::new(x, s0), s0);
+        let ty = tc.infer(&mut arena, &mut levels, &env, &ctx, bogus).unwrap();
+        assert!(tc
+            .converter()
+            .is_def_eq(&mut arena, &env, &ctx, ty, expected)
+            .unwrap());
+    }
+
+    #[test]
+    fn test_polymorphic_identity_type() {
+        // λ(A:Sort0). λ(x:A). x  :  Π(A:Sort0). Π(x:A). A
+        // In the inner Π, A is #1 (x is #0).
+        let mut arena = Arena::new();
+        let mut levels = LevelArena::new();
+        let env = Environment::new();
+        let ctx = Context::new();
+        let mut tc = TypeChecker::new();
+        let x = SymbolId::new(0);
+
+        let s0 = sort(&mut arena, &mut levels, 0);
+        let v0 = arena.mk_var(0);
+        let v1 = arena.mk_var(1);
+
+        let inner = arena.mk_lam(Binder::new(x, v0), v0);
+        let id = arena.mk_lam(Binder::new(x, s0), inner);
+        let inner_ty = arena.mk_pi(Binder::new(x, v0), v1);
+        let expected = arena.mk_pi(Binder::new(x, s0), inner_ty);
+
+        let ty = tc.infer(&mut arena, &mut levels, &env, &ctx, id).unwrap();
+        assert_eq!(ty, expected);
+        assert!(tc.check(&mut arena, &mut levels, &env, &ctx, id, expected).is_ok());
+
+        // And the wrong answer the old kernel gave is rejected.
+        let wrong_inner = arena.mk_pi(Binder::new(x, v0), v0);
+        let wrong = arena.mk_pi(Binder::new(x, s0), wrong_inner);
+        assert!(tc.check(&mut arena, &mut levels, &env, &ctx, id, wrong).is_err());
+    }
+
+    #[test]
+    fn test_substitution_lowers_outer_variables() {
+        // (λ(y:Sort0). #1) Sort0 under one binder of type Sort1 should
+        // reduce to #0 (the outer variable), not stay #1.
+        let mut arena = Arena::new();
+        let mut levels = LevelArena::new();
+        let env = Environment::new();
+        let mut ctx = Context::new();
+        let mut tc = TypeChecker::new();
+        let x = SymbolId::new(0);
+
+        let s0 = sort(&mut arena, &mut levels, 0);
+        let s1 = sort(&mut arena, &mut levels, 1);
+        ctx.push_var(x, s1);
+        let v0 = arena.mk_var(0);
+        let v1 = arena.mk_var(1);
+        let lam = arena.mk_lam(Binder::new(x, s0), v1);
+        let app = arena.mk_app(lam, s0);
+
+        let nf = tc.converter().whnf(&mut arena, &env, &ctx, app).unwrap();
+        assert_eq!(nf, v0);
     }
 }
